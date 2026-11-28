@@ -6,6 +6,33 @@ from google.cloud import bigquery, storage
 from src.logging_config import configure_logging
 from src.util import get_str_date
 
+# Map each dimension to its columns, with the merge key first.
+DIMENSION_COLUMNS = {
+  "dim_agency": (
+    "agency_key", "agency_id", "agency_name",
+  ),
+  "dim_complaint_type": (
+    "complaint_type_key", "complaint_type", "descriptor",
+  ),
+  "dim_location": (
+    "location_key", "incident_zip", "incident_address", "street_name",
+    "address_type", "landmark", "city", "police_precinct", "borough",
+    "latitude", "longitude",
+  ),
+  "dim_status": (
+    "status_key", "status",
+  ),
+  "dim_date": (
+    "date_key", "full_date", "day", "month", "month_name",
+    "quarter", "year", "day_of_week",
+  ),
+}
+
+FACT_ATTRIBUTES = (
+  "agency_key", "complaint_type_key", "location_key", "status_key",
+  "date_key", "resolution_date_key", "created_date",
+  "resolution_action_updated_date", "complaint_count",
+)
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -160,5 +187,195 @@ def save_parquet(df, destination, bucket_name=None, local_dir="data"):
 
   return str(path)
     
+def load_parquet_to_staging(
+  client: bigquery.Client,
+  source_uri: str,
+  table_id: str,
+) -> int:
+  """
+  Replace a BigQuery staging table with a Parquet file from GCS.
 
+  Parameters
+  ----------
+  client : bigquery.Client
+    Client used to submit the load job.
+  source_uri : str
+    GCS URI of the Parquet file.
+  table_id : str
+    Fully qualified staging table ID.
+
+  Returns
+  -------
+  row_count : int
+    Number of rows loaded into the staging table.
+  """
+  if not source_uri.startswith("gs://"):
+    raise ValueError(
+      f"Expected a gs:// URI for {table_id}, got {source_uri!r}.")
+
+  job_config = bigquery.LoadJobConfig(
+    source_format=bigquery.SourceFormat.PARQUET,
+    write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE)
+
+  logger.info("Loading %s into %s", source_uri, table_id)
+  load_job = client.load_table_from_uri(
+    source_uri, table_id, job_config=job_config)
+  load_job.result()
+
+  row_count = load_job.output_rows
+  logger.info("Loaded %s rows into %s", row_count, table_id)
+  return row_count
+
+def load_modeled_tables_to_staging(
+  modeled_paths: dict[str, dict[str, str]],
+  staging_dataset: str,
+) -> dict[str, int]:
+  """
+  Load the modeled Parquet files into BigQuery staging.
+
+  Parameters
+  ----------
+  modeled_paths : dict
+    Export paths by table name. Each entry contains a ``parquet`` URI.
+  staging_dataset : str
+    Dataset ID within the client's project.
+
+  Returns
+  -------
+  loaded_rows : dict
+    Loaded row counts by table name.
+  """
+  loaded_rows = {}
+
+  with bigquery.Client() as client:
+    staging = f"{client.project}.{staging_dataset}"
+
+    for table_name, paths in modeled_paths.items():
+      loaded_rows[table_name] = load_parquet_to_staging(
+        client, source_uri=paths["parquet"], table_id=f"{staging}.{table_name}")
+
+  return loaded_rows
+
+def _merge_statement(
+  *,
+  source_table: str,
+  target_table: str,
+  match_key: str,
+  columns: tuple[str, ...],
+  update_columns: tuple[str, ...] = (),
+) -> str:
+  """
+  Build a MERGE with explicit insert columns and optional updates.
+  """
+  insert_columns = ", ".join(f"`{column}`" for column in columns)
+  insert_values = ", ".join(f"source.`{column}`" for column in columns)
+
+  clauses = [
+    f"MERGE `{target_table}` AS target",
+    f"USING `{source_table}` AS source",
+    f"ON target.`{match_key}` = source.`{match_key}`"
+  ]
+
+  if update_columns:
+    assignments = ",\n    ".join(
+      f"`{column}` = source.`{column}`" for column in update_columns)
+    clauses.extend([
+      "WHEN MATCHED THEN",
+      f"  UPDATE SET\n    {assignments}",
+    ])
+
+  clauses.extend([
+    "WHEN NOT MATCHED THEN",
+    f"  INSERT ({insert_columns})",
+    f"  VALUES ({insert_values});",
+  ])
+
+  return "\n".join(clauses)
+
+
+def merge_modeled_tables_to_warehouse(
+  staging_dataset: str,
+  warehouse_dataset: str,
+) -> None:
+  """
+  Merge the staged dimensions and fact table in one transaction.
+
+  Parameters
+  ----------
+  staging_dataset : str
+    Dataset ID containing the staged batch.
+  warehouse_dataset : str
+    Dataset ID containing the destination tables.
+  """
+  if staging_dataset == warehouse_dataset:
+    raise ValueError("Staging and warehouse must be different datasets.")
+
+  with bigquery.Client() as client:
+    staging = f"{client.project}.{staging_dataset}"
+    warehouse = f"{client.project}.{warehouse_dataset}"
+    statements = ["BEGIN TRANSACTION;"]
+
+    for table_name, columns in DIMENSION_COLUMNS.items():
+      update_columns = ("agency_name",) if table_name == "dim_agency" else ()
+      statement = _merge_statement(
+        source_table=f"{staging}.{table_name}",
+        target_table=f"{warehouse}.{table_name}",
+        match_key=columns[0],
+        columns=columns,
+        update_columns=update_columns)
+      statements.append(statement)
+
+    fact_statement = _merge_statement(
+      source_table=f"{staging}.fact_complaints",
+      target_table=f"{warehouse}.fact_complaints",
+      match_key="complaint_id",
+      columns=("complaint_key", "complaint_id", *FACT_ATTRIBUTES),
+      update_columns=FACT_ATTRIBUTES)
+    statements.extend([fact_statement, "COMMIT TRANSACTION;"])
+
+    query = "\n\n".join(statements)
+    logger.info("Merging staged batch from %s into %s", staging, warehouse)
+    client.query(query).result()
+    logger.info("Warehouse merge committed for %s", warehouse)
+
+def verify_staged_complaints_in_warehouse(
+  staging_dataset: str,
+  warehouse_dataset: str,
+) -> None:
+  """
+  Verify that every staged complaint ID exists in the warehouse.
+
+  Parameters
+  ----------
+  staging_dataset : str
+    Dataset ID containing the staged fact table.
+  warehouse_dataset : str
+    Dataset ID containing the merged fact table.
+
+  Raises
+  ------
+  ValueError
+    If at least one staged complaint ID is missing from the warehouse.
+  """
+  with bigquery.Client() as client:
+    staging_table = f"{client.project}.{staging_dataset}.fact_complaints"
+    warehouse_table = f"{client.project}.{warehouse_dataset}.fact_complaints"
+
+    query = f"""
+      SELECT COUNT(*) AS missing_count
+      FROM \`{staging_table}\` AS staged
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM \`{warehouse_table}\` AS loaded
+        WHERE loaded.complaint_id = staged.complaint_id
+      )
+    """
+    result = next(iter(client.query(query).result()))
+
+  if result.missing_count > 0:
+    raise ValueError(
+      f"{result.missing_count:,} staged complaints are missing "
+      f"from {warehouse_table}.")
+
+  logger.info("Warehouse check passed for %s", warehouse_table)
   

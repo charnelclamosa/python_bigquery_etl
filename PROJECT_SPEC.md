@@ -1,24 +1,22 @@
-from pathlib import Path
-import pypandoc
+# NYC 311 ETL Pipeline to BigQuery — Project Specification
 
-markdown = r"""# NYC 311 ETL Pipeline to BigQuery — Project Specification
-
-> **Status:** Work in progress  
+> **Status:** BigQuery staging and warehouse loading verified on November 28, 2026
+>
 > **Purpose:** Personal portfolio project for practicing Python-based ETL, dimensional modeling, and loading data into Google BigQuery.
 
 ## 1. Project Overview
 
 This project builds a batch ETL pipeline using the NYC 311 Service Requests dataset from NYC Open Data.
 
-The pipeline will:
+The pipeline:
 
 1. **Extract** service-request records from the Socrata API using Python and `sodapy`.
 2. **Transform** the extracted records using Python and Pandas.
 3. **Load** the transformed data into Google BigQuery for analytical querying.
 
-Parquet will be used as the intermediate file format. Google Cloud Storage (GCS) will provide cloud-based file staging.
+Parquet is the intermediate load format. Google Cloud Storage (GCS) holds the UAT batch files. CSV exports support inspection.
 
-The project is being developed locally first, then will be containerized with Docker and deployed as a Google Cloud Run Job triggered by Cloud Scheduler.
+The pipeline runs in Docker through FastAPI. Deployment as a Google Cloud Run Job triggered by Cloud Scheduler is planned.
 
 ## 2. Learning Objectives
 
@@ -54,7 +52,6 @@ The extraction currently requests fields needed for the fact table and dimension
 | `complaint_type`, `descriptor` | `dim_complaint_type` |
 | `incident_zip`, `incident_address`, `street_name`, `address_type`, `landmark`, `city`, `police_precinct`, `borough`, `latitude`, `longitude` | `dim_location` |
 | `status` | `dim_status` |
-| `resolution_description` | `dim_resolution` |
 | `created_date` | Complaint creation timestamp and creation-date dimension reference |
 | `resolution_action_updated_date` | Resolution/action timestamp and resolution-date dimension reference |
 
@@ -64,7 +61,7 @@ The extraction currently requests fields needed for the fact table and dimension
 
 ## 4. Architecture
 
-### Planned end-to-end flow
+### Current UAT flow
 
 ```text
                  NYC 311 Socrata API
@@ -86,10 +83,10 @@ The extraction currently requests fields needed for the fact table and dimension
                Google Cloud Storage
                           |
                           v
-                BigQuery load jobs
+             BigQuery staging loads
                           |
                           v
-              BigQuery warehouse tables
+           Transactional warehouse merges
                  (star schema)
 ```
 
@@ -188,19 +185,18 @@ The current implementation collects all pages into memory before returning the r
 | Duplicate removal by `unique_key` | Implemented |
 | Missing-value conversion | Implemented through utility function |
 | Watermark retrieval and return | Implemented through utility functions |
-| Durable raw Parquet output | Planned |
-| GCS upload | Planned |
-| BigQuery loading | Planned |
+| Local raw CSV and cleaned Parquet | Implemented |
+| GCS upload | Implemented |
+| BigQuery loading | Implemented |
 
 ## 7. Dimensional Data Model
 
-The warehouse will use a **star schema** with one fact table and the following dimensions:
+The warehouse uses a **star schema** with one fact table and the following dimensions:
 
 - `dim_agency`
 - `dim_complaint_type`
 - `dim_location`
 - `dim_status`
-- `dim_resolution`
 - `dim_date`
 
 `dim_facility` is intentionally excluded from the current model.
@@ -211,13 +207,12 @@ The warehouse will use a **star schema** with one fact table and the following d
 
 | Column | Description |
 |---|---|
-| `complaint_key` | Warehouse-generated surrogate primary key |
+| `complaint_key` | Deterministic surrogate primary key generated during modeling |
 | `complaint_id` | Source `unique_key`; natural/business identifier |
 | `agency_key` | FK to `dim_agency` |
 | `complaint_type_key` | FK to `dim_complaint_type` |
 | `location_key` | FK to `dim_location` |
 | `status_key` | FK to `dim_status` |
-| `resolution_key` | FK to `dim_resolution` |
 | `date_key` | FK to `dim_date` for the complaint creation date |
 | `resolution_date_key` | FK to `dim_date` for the resolution/action update date |
 | `created_date` | Original source creation timestamp |
@@ -267,15 +262,6 @@ The two date foreign keys reference the same `dim_date` table in different roles
 | `status_key` | Surrogate primary key |
 | `status` | Current complaint status in the source record |
 
-#### `dim_resolution`
-
-| Column | Description |
-|---|---|
-| `resolution_key` | Surrogate primary key |
-| `resolution_description` | Source resolution/action description |
-
-The resolution description may contain verbose or high-cardinality text. During transformation, assess its distinct-value count and consistency. If it does not form a useful reusable dimension, consider retaining it as a descriptive fact attribute or grouping it into meaningful categories.
-
 #### `dim_date`
 
 | Column | Description |
@@ -293,18 +279,16 @@ The date dimension contains calendar attributes, not hour/minute-level rows. Ori
 
 ### Modeling notes
 
-- Dimension keys are warehouse-generated surrogate keys.
+- The modeling step generates deterministic signed 64-bit surrogate keys for attribute-based dimensions. Date keys use integer `YYYYMMDD` values.
 - `complaint_id` preserves the source `unique_key` and identifies the complaint across pipeline runs.
 - `complaint_count` is a derived measure equal to `1` per fact row.
 - The current fact design represents the complaint's latest available state, not a full history of every status change.
 - If status history becomes a requirement, add a separate status-event or periodic-snapshot fact rather than treating the current fact as historical status tracking.
-- Since the current design rebuilds dimensions and facts together, surrogate keys can be regenerated consistently within each full rebuild. If incremental dimension maintenance is introduced, key persistence and change handling must be designed explicitly.
+- The pipeline builds dimensions and facts together per batch. The warehouse matches dimensions on their keys and matches facts on `complaint_id`. A missing resolution action timestamp leaves `resolution_date_key` null.
 
 ## 8. Transformation Requirements
 
-Transformations will be implemented in Python/Pandas.
-
-Planned processing includes:
+The pipeline cleans and models the data in Python with pandas. The transformation requirements include:
 
 1. Normalize column names and text values.
 2. Convert source fields to appropriate data types.
@@ -322,51 +306,18 @@ The original timestamp values should be retained in the fact table even when dat
 
 ## 9. Loading Design
 
-The planned load flow is:
+1. Write raw records as CSV, cleaned records as Parquet, and each modeled table in both formats. Local outputs are stored under `data/`. UAT outputs go to GCS, with modeled files under `<run-date>/modeled/<run-id>/`.
+2. Load the six modeled Parquet files into the `staging` dataset. Each load replaces the corresponding staging table. Run one UAT batch at a time because staging table names are shared.
+3. Merge the five dimensions by their dimension keys and `fact_complaints` by `complaint_id` into `warehouse` within one BigQuery transaction.
+4. Save the watermark in `data/state.json` after the transaction commits. Local runs save it after the exports succeed.
 
-1. Write extracted or transformed batches to Parquet.
-2. Upload Parquet files to a Google Cloud Storage bucket.
-3. Load the transformed datasets into BigQuery using BigQuery load jobs.
-4. Populate the dimension and fact tables.
-
-A possible GCS layout:
-
-```text
-gs://<bucket>/
-    raw/
-        service_requests_<batch-id>.parquet
-    transformed/
-        dim_agency.parquet
-        dim_complaint_type.parquet
-        dim_location.parquet
-        dim_status.parquet
-        dim_resolution.parquet
-        dim_date.parquet
-        fact_complaints.parquet
-```
-
-A possible BigQuery layout:
-
-```text
-BigQuery project
-└── nyc_311
-    ├── staging
-    │   └── stg_service_requests
-    └── warehouse
-        ├── dim_agency
-        ├── dim_complaint_type
-        ├── dim_location
-        ├── dim_status
-        ├── dim_resolution
-        ├── dim_date
-        └── fact_complaints
-```
-
-The exact dataset and table names may be adjusted during implementation. Staging and warehouse tables should remain logically separated.
+Set `BIGQUERY_STAGING_DATASET=staging` and `BIGQUERY_WAREHOUSE_DATASET=warehouse` for UAT. Each dataset contains the same six table names. [The warehouse join query](sql/complaints_with_dimensions.sql) returns complaints with their dimension attributes.
 
 ## 10. Data Quality and Reliability
 
-Planned checks include:
+Manual BigQuery checks confirmed **143,005 fact rows and 143,005 distinct complaint IDs** on the initial batch, with zero missing IDs or dimension references. Replaying that batch added no duplicate complaints. A later run staged **142,698 fact rows**, committed the warehouse transaction, and saved the watermark. A post-merge check found zero staged complaint IDs missing from the warehouse.
+
+Automated coverage for the load and failure paths remains planned. Checks include:
 
 | Check | Expected behavior |
 |---|---|
@@ -389,6 +340,7 @@ The current `src/server.py` exposes a small FastAPI interface:
 |---|---|
 | `GET /api/healthz` | Health check |
 | `GET /api/etl/extract` | Development endpoint that invokes extraction |
+| `POST /api/etl/run` | Run extraction, transformation, dimensional modeling, and export. In UAT, also stage and merge in BigQuery. |
 
 FastAPI is currently used as a local development/testing interface. It is not the ETL execution mechanism planned for Cloud Run Jobs. The deployed job should execute the pipeline as a process, run to completion, and exit with an appropriate status code.
 
@@ -398,9 +350,8 @@ FastAPI is currently used as a local development/testing interface. It is not th
 
 Planned GCP deployment:
 
-- Build the ETL Docker image.
-- Push the image to Artifact Registry.
-- Configure a Cloud Run Job to execute the ETL entry point.
+- Push the existing ETL Docker image to Artifact Registry.
+- Add a process entry point for Cloud Run Jobs and persist the watermark in durable storage across job executions.
 - Configure Cloud Scheduler to trigger the job on a daily schedule.
 - Use a dedicated service account with least-privilege access to GCS and BigQuery.
 - Store API credentials in environment configuration or Secret Manager.
@@ -428,35 +379,18 @@ Exact free-tier eligibility and pricing depend on current GCP terms, region, and
 
 ## 14. Repository Structure
 
-The repository is evolving. The current code includes `src/extract.py`, `src/server.py`, `src/logging_config.py`, and utility functions. The following is a target structure, not a statement that every module already exists.
-
-```text
-nyc-311-etl/
-├── README.md
-├── PROJECT_SPEC.md
-├── requirements.txt
-├── Dockerfile
-├── Makefile
-├── src/
-│   ├── __init__.py
-│   ├── extract.py
-│   ├── transform.py
-│   ├── model.py
-│   ├── load.py
-│   ├── storage.py
-│   ├── quality.py
-│   ├── server.py
-│   ├── logging_config.py
-│   └── util.py
-├── tests/
-│   ├── test_extract.py
-│   ├── test_transform.py
-│   ├── test_model.py
-│   └── test_quality.py
-├── docs/
-│   └── data_model.puml
-└── data/                  # Local development data; gitignored
-```
+| Path | Purpose |
+|---|---|
+| `src/extract.py` | Socrata extraction |
+| `src/transform.py`, `src/validation.py` | Data cleaning and validation |
+| `src/dimensions/`, `src/facts/` | Star schema builders |
+| `src/load.py` | Local and GCS exports, BigQuery staging and warehouse loading |
+| `src/server.py` | FastAPI endpoints and pipeline orchestration |
+| `src/util.py` | Watermark and date helpers |
+| `tests/test_transform.py` | Transformation unit tests |
+| `sql/complaints_with_dimensions.sql` | Warehouse reporting query |
+| `docs/` | Data model and cloud pipeline diagrams |
+| `data/` | Local exports and watermark |
 
 ## 15. Milestones
 
@@ -464,12 +398,12 @@ nyc-311-etl/
 |---|---|---|---|
 | 1 | Project and data model design | Source, grain, dimensions, and fact table defined | Done |
 | 2 | API extraction | Paginated extraction, retries, date filtering, and watermark handling | Done |
-| 3 | Local Parquet output | Extracted batches saved locally as Parquet | In progress |
-| 4 | Data transformation | Cleaning, validation, deduplication, and dimensional model built with Pandas | Planned |
-| 5 | GCS staging | Parquet files uploaded to Cloud Storage | Planned |
-| 6 | BigQuery loading | Staging, dimension, and fact tables loaded successfully | Planned |
+| 3 | Local Parquet output | Cleaned batches and modeled tables saved locally as Parquet | Done |
+| 4 | Data transformation | Cleaning, validation, deduplication, and dimensional model built with Pandas | Done |
+| 5 | GCS staging | Parquet files uploaded to Cloud Storage | Done |
+| 6 | BigQuery loading | Staging, dimension, and fact tables loaded successfully | Done |
 | 7 | Testing and data quality | Unit tests and pipeline checks pass | Planned |
-| 8 | Containerization | ETL image builds and runs locally | Planned |
+| 8 | Containerization | ETL image builds and runs locally | Done |
 | 9 | GCP deployment | Cloud Run Job completes successfully | Planned |
 | 10 | Scheduling | Cloud Scheduler triggers the job successfully | Planned |
 
@@ -497,14 +431,3 @@ The project will be considered complete when:
 - Slowly changing dimensions (SCD Type 2).
 - A separate facility dimension.
 - Dashboard development (may be considered later).
-"""
-
-output_path = "/mnt/data/PROJECT_SPEC.md"
-pypandoc.convert_text(
-    markdown,
-    "md",
-    format="md",
-    outputfile=output_path,
-    extra_args=["--standalone"],
-)
-print(f"Created: {output_path}")
